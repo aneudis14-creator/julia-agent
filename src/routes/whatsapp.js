@@ -149,71 +149,9 @@ function getAlcantaraClinicFromText(doctor, text) {
 // si fueran el nombre del paciente, SIN rechazar nombres dominicanos reales
 // compuestos ("Juan de la Cruz", "Ana de los Santos").
 
-// 1) Si el texto COMPLETO es una de estas, no es un nombre.
-var NAME_EXACT_BLACKLIST = [
-  'julia','doctor','doctora','dr','dra','paciente','cliente','señor','senor','señora','senora',
-  'gracias','hola','buenas','ok','okay','si','no','ya','bien','claro','listo','vale','perfecto',
-  'entendido','correcto','gusto','cita','consulta','seguro','privado','usted','yo'
-];
-
-// 2) Si EMPIEZA con una de estas, no es un nombre (verbos, saludos, particulas).
-var NAME_FIRSTWORD_BLACKLIST = [
-  'le','les','lo','me','mi','te','se','un','una','unos','unas','el','ella','ellos',
-  'hola','buenas','buenos','buen','bueno','buena','gracias','perfecto','ok','okay','si','no','ya',
-  'bien','claro','listo','vale','entendido','correcto','disculpe','disculpa','perdon','perdón',
-  'quiero','puedo','tengo','necesito','quisiera','deseo','busco','vengo','voy','estoy','seria','sería',
-  'donde','dónde','cuando','cuándo','como','cómo','que','qué','cual','cuál','cuanto','cuánto','cuanta','cuánta','porque','por',
-  'para','con','sin','es','esta','está','son','fue','hay','dr','dra','doctor','doctora','sr','sra',
-  'paciente','cita','citas','consulta','horario','horarios','precio','precios','costo',
-  'manana','mañana','hoy','ayer','tarde','noche','dia','día',
-  'lunes','martes','miercoles','miércoles','jueves','viernes','sabado','sábado','domingo',
-  'gusto','coordino','cuento','favor','ayuda','informacion','información','quisiera'
-];
-
-// 3) Si CUALQUIER palabra es una de estas, no es un nombre.
-//    OJO: aqui NO van 'de','la','los','las','del' porque si aparecen en
-//    nombres dominicanos reales (Juan de la Cruz, Ana de los Santos).
-var NAME_ANYWORD_BLACKLIST = [
-  'coordino','cuento','quiero','puedo','tengo','necesito','quisiera','gracias','hola',
-  'cita','citas','consulta','horario','horarios','precio','precios','costo','seguro',
-  'doctor','doctora','paciente','disculpe','disculpa','porque','cuanto','cuánto'
-];
-
-// Quita prefijos como "soy", "me llamo", "mi nombre es" para quedarse con el nombre.
-function stripNamePrefix(text) {
-  if (!text) return '';
-  var t = String(text).trim();
-  var prefixes = [
-    /^me\s+llamo\s+/i, /^mi\s+nombre\s+es\s+/i, /^mi\s+nombre\s+/i,
-    /^yo\s+soy\s+/i, /^soy\s+/i, /^es\s+/i, /^habla\s+/i, /^le\s+habla\s+/i
-  ];
-  for (var i = 0; i < prefixes.length; i++) {
-    if (prefixes[i].test(t)) { t = t.replace(prefixes[i], '').trim(); break; }
-  }
-  return t;
-}
-
-function isValidPatientName(name) {
-  if (!name || typeof name !== 'string') return false;
-  var trimmed = stripNamePrefix(name).trim().replace(/[.,;:]+$/, '');
-  if (trimmed.length < 3 || trimmed.length > 45) return false;
-  if (/[0-9]/.test(trimmed)) return false;                                  // nunca numeros
-  if (!/^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ\s'\-]+$/.test(trimmed)) return false;        // solo letras/espacio/guion/apostrofe
-
-  var lower = trimmed.toLowerCase();
-  if (NAME_EXACT_BLACKLIST.indexOf(lower) !== -1) return false;             // el texto completo es una palabra comun
-
-  var words = trimmed.split(/\s+/);
-  if (words.length > 5) return false;                                       // una frase larga no es un nombre
-  if (NAME_FIRSTWORD_BLACKLIST.indexOf(words[0].toLowerCase()) !== -1) return false;
-
-  for (var i = 0; i < words.length; i++) {
-    if (NAME_ANYWORD_BLACKLIST.indexOf(words[i].toLowerCase()) !== -1) return false;
-  }
-  // Debe existir al menos una palabra "real" de 3+ letras
-  if (!words.some(function(x) { return x.length >= 3; })) return false;
-  return true;
-}
+var names = require('./names');
+var isValidPatientName = names.isValidPatientName;
+var stripNamePrefix = names.stripNamePrefix;
 
 // ── CAPTURA DE CORREO Y CUMPLEANOS (solo dia y mes, NUNCA el año) ────────
 // Se usa en la campana de actualizacion de datos de Quiropedia.
@@ -1917,33 +1855,32 @@ router.post('/webhook', async function(req, res) {
       if (!clientData.has(convKey2)) clientData.set(convKey2, { phone: phone, doctor: doctor.key, firstSeen: Date.now() });
       var cData = clientData.get(convKey2);
       
-      // Si Julia llamo a alguien por nombre en su respuesta, guardarlo
-      // (SOLO si pasa la validacion estricta de isValidPatientName)
-      if (reply && !cData.name) {
-        var nameMatch = reply.match(/(?:gusto|gracias|hola|bienvenid[oa]),?\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñA-ZÁÉÍÓÚÑ]+)?)/i);
-        if (nameMatch) {
-          var detectedName = nameMatch[1].trim();
-          if (isValidPatientName(detectedName)) {
-            cData.name = detectedName;
-            console.log('[Nombre] Detectado y validado: ' + detectedName + ' para ' + phone);
-          } else {
-            console.log('[Nombre] Candidato descartado (no valido): "' + detectedName + '" para ' + phone);
-          }
+      // NOMBRE DEL PACIENTE (ver src/routes/names.js):
+      // solo se guarda si el paciente lo dijo explicitamente ("me llamo Ana")
+      // o si respondio con su nombre justo despues de que Julia se lo pidio.
+      // Nunca se adivina de cualquier frase corta ("Yo le llamo", "Le coordino").
+      var lastUserMsg = null, prevAssistantText = '';
+      for (var iN = history.length - 1; iN >= 0; iN--) {
+        if (!lastUserMsg) {
+          if (history[iN].role === 'user') lastUserMsg = history[iN];
+        } else if (history[iN].role === 'assistant') { prevAssistantText = history[iN].content || ''; break; }
+      }
+      if (!cData.name && lastUserMsg) {
+        var nombreDirecto = names.nameFromUserMessage(lastUserMsg.content, prevAssistantText);
+        if (nombreDirecto) {
+          cData.name = nombreDirecto;
+          console.log('[Nombre] Paciente dio su nombre (validado): ' + cData.name + ' para ' + phone);
         }
       }
-      
-      // Detectar si el usuario dio su nombre directamente
-      // (SOLO si pasa la validacion estricta - nunca guarda "Le coordino", numeros, etc.)
-      var lastUserMsg = history.filter(function(h) { return h.role === 'user'; }).slice(-1)[0];
-      if (lastUserMsg && !cData.name) {
-        var userText = (lastUserMsg.content || '').trim();
-        if (!userText.includes('?') && !userText.includes('!') && isValidPatientName(userText)) {
-          // Guardar el nombre LIMPIO (sin "soy", "me llamo", etc.)
-          cData.name = stripNamePrefix(userText).trim().replace(/[.,;:]+$/, '');
-          console.log('[Nombre] Paciente dio su nombre directo (validado): ' + cData.name + ' para ' + phone);
+      if (!cData.name && reply) {
+        var textosPaciente = history.filter(function(h) { return h.role === 'user'; }).map(function(h) { return h.content || ''; });
+        var nombreRespuesta = names.nameFromJuliaReply(reply, textosPaciente);
+        if (nombreRespuesta) {
+          cData.name = nombreRespuesta;
+          console.log('[Nombre] Detectado en respuesta y confirmado por el paciente: ' + cData.name + ' para ' + phone);
         }
       }
-      
+
       // CAMPANA DE ACTUALIZACION DE DATOS (solo Quiropedia por ahora):
       // capturar correo y cumpleanos (dia y mes) si el paciente los comparte
       if (doctor.key === 'quiropedia' && lastUserMsg) {
